@@ -1,0 +1,237 @@
+name: fork-test-release
+
+on:
+  push:
+    branches:
+      - test/fork-build
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Prerelease tag and version string (must start with vX.Y.Z)
+        required: false
+        default: v1.5.7-connector-test
+        type: string
+      platforms:
+        description: Docker image platforms to build
+        required: false
+        default: linux/amd64
+        type: choice
+        options:
+          - linux/amd64
+          - linux/amd64,linux/arm64
+      push_image:
+        description: Build and push Docker image to GHCR
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: fork-test-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-connectors:
+    name: Build and publish 5-platform connector test release
+    if: github.repository != 'razeencheng/iosbackup'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout source
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        # actions/setup-go v7.0.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve test release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-v1.5.7-connector-test}"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::tag must start with vX.Y.Z, got $tag"
+            exit 1
+          fi
+          owner_lc="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "owner_lc=$owner_lc" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify 5-platform connector binaries
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          go test -race -count=1 ./cmd/iosbk-connector ./internal/connector
+          mkdir -p dist
+          for target in windows/amd64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            ext=""
+            if [ "$os" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
+              -ldflags="-w -s -X main.version=$TAG" \
+              -o "dist/iosbk-connector-${os}-${arch}${ext}" ./cmd/iosbk-connector
+          done
+          test "$(./dist/iosbk-connector-linux-amd64 version)" = "iosbk-connector $TAG"
+          (
+            cd dist
+            sha256sum \
+              iosbk-connector-windows-amd64.exe \
+              iosbk-connector-darwin-amd64 \
+              iosbk-connector-darwin-arm64 \
+              iosbk-connector-linux-amd64 \
+              iosbk-connector-linux-arm64 \
+              > iosbk-connector-sha256sums.txt
+            sha256sum -c iosbk-connector-sha256sums.txt
+          )
+
+      - name: Upload connector workflow artifact
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: iosbk-connector-${{ steps.meta.outputs.tag }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            dist/iosbk-connector-windows-amd64.exe
+            dist/iosbk-connector-darwin-amd64
+            dist/iosbk-connector-darwin-arm64
+            dist/iosbk-connector-linux-amd64
+            dist/iosbk-connector-linux-arm64
+            dist/iosbk-connector-sha256sums.txt
+
+      - name: Write prerelease notes
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          OWNER_LC: ${{ steps.meta.outputs.owner_lc }}
+        run: |
+          set -euo pipefail
+          cat > dist/notes.md <<EOF
+          Fork test build for remote USB connector end-to-end verification (not an official upstream release).
+
+          Run the test container with:
+
+          \`\`\`bash
+          docker run --rm --name iosbk-test --network host --privileged \\
+            --tmpfs /tmp:size=64m,mode=1777 --tmpfs /var/run:size=16m,mode=0755 \\
+            -e PORT=9000 -e LOG_LEVEL=INFO -e IOSBK_LISTEN_ADDR=0.0.0.0 \\
+            -e IOSBK_CONNECTOR_ENABLED=true \\
+            -e IOSBK_CONNECTOR_DOWNLOAD_BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \\
+            -v ./test-data/backups:/backups \\
+            -v ./test-data/configs:/configs \\
+            -v ./test-data/lockdown:/var/lib/lockdown \\
+            ghcr.io/${OWNER_LC}/iosbackup:${TAG}
+          \`\`\`
+          EOF
+
+      - name: Publish fork prerelease
+        # softprops/action-gh-release v3.0.4
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          body_path: dist/notes.md
+          prerelease: true
+          make_latest: false
+          draft: false
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/iosbk-connector-windows-amd64.exe
+            dist/iosbk-connector-darwin-amd64
+            dist/iosbk-connector-darwin-arm64
+            dist/iosbk-connector-linux-amd64
+            dist/iosbk-connector-linux-arm64
+            dist/iosbk-connector-sha256sums.txt
+
+  build-image:
+    name: Build and push fork test container image
+    if: github.repository != 'razeencheng/iosbackup' && (github.event_name != 'workflow_dispatch' || inputs.push_image)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout source
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Resolve image metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-v1.5.7-connector-test}"
+          platforms="${INPUT_PLATFORMS:-linux/amd64}"
+          build_date="$(./scripts/read_release_manifest.sh release/manifest.env IOSBK_BUILD_DATE)"
+          owner_lc="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "tag=$tag"
+            echo "platforms=$platforms"
+            echo "build_date=$build_date"
+            echo "image=ghcr.io/${owner_lc}/iosbackup"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        # docker/login-action v4.8.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Set up QEMU
+        if: contains(steps.meta.outputs.platforms, 'arm64')
+        # docker/setup-qemu-action v4.4.0; binfmt qemu-v10.2.3-68
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        # docker/setup-buildx-action v4.4.1; Buildx v0.36.1; BuildKit v0.32.2
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          version: v0.36.1
+          driver-opts: |
+            image=docker.io/moby/buildkit@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8
+
+      - name: Build and push test image
+        # docker/build-push-action v7.4.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          platforms: ${{ steps.meta.outputs.platforms }}
+          push: true
+          pull: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          build-args: |
+            IOSBK_VERSION=${{ steps.meta.outputs.tag }}
+            IOSBK_BUILD_DATE=${{ steps.meta.outputs.build_date }}
+            IOSBK_COMMIT=${{ github.sha }}
+            IOSBK_SOURCE_URL=https://github.com/${{ github.repository }}
